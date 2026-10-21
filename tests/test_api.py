@@ -111,9 +111,9 @@ def test_video_rejects_wrong_extension() -> None:
 def test_dictionary_longest_match() -> None:
     from app.text_to_vsl_video import KaggleVSLDictionary
 
-    matched, unknown = KaggleVSLDictionary().longest_matches("Tôi đi học")
-    assert matched == ["đi học"]
-    assert unknown == ["tôi"]
+    matched, unknown = KaggleVSLDictionary().longest_matches("Tôi đi học xyz")
+    assert matched == ["tôi", "đi học"]
+    assert unknown == ["xyz"]
 
 
 def test_vocabulary_summary() -> None:

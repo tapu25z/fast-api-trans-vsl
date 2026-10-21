@@ -33,6 +33,21 @@ def _tokens(value: str) -> set[str]:
     return {token for token in normalized_key(value).split() if len(token) > 1}
 
 
+COMMON_ALIASES: dict[str, str] = {
+    # Đại từ nhân xưng
+    "tôi": "chúng tôi (đại từ)",
+    "mình": "chúng tôi (đại từ)",
+    "chúng tôi": "chúng tôi (đại từ)",
+    "chúng ta": "chúng tôi (đại từ)",
+    "họ": "họ (đại từ)",
+    "các bạn": "các bạn (2 người)",
+    # Từ ngữ giao tiếp thông dụng
+    "xin chào": "chào",
+    "cảm ơn": "lễ phép",
+    "xe hơi": "ô tô",
+}
+
+
 class KaggleVSLDictionary:
     def __init__(self) -> None:
         self._labels: dict[str, dict] | None = None
@@ -49,6 +64,14 @@ class KaggleVSLDictionary:
                 entry = labels.setdefault(key, {"label": label, "videos": []})
                 if filename and filename not in entry["videos"]:
                     entry["videos"].append(filename)
+        for alias, target in COMMON_ALIASES.items():
+            target_key = normalized_key(target)
+            alias_key = normalized_key(alias)
+            if target_key in labels and alias_key not in labels:
+                labels[alias_key] = {
+                    "label": alias,
+                    "videos": list(labels[target_key]["videos"]),
+                }
         self._labels = labels
         return labels
 
@@ -69,7 +92,7 @@ class KaggleVSLDictionary:
         scored.sort(reverse=True)
         return [item[2] for item in scored[:limit]]
 
-    def longest_matches(self, text: str) -> tuple[list[str], list[str]]:
+    def ordered_matches(self, text: str) -> list[tuple[str, bool]]:
         labels = self._load()
         words = normalized_key(text).split()
         phrases = {
@@ -78,8 +101,7 @@ class KaggleVSLDictionary:
             if key
         }
         max_length = max((len(phrase) for phrase in phrases), default=1)
-        matched: list[str] = []
-        unknown: list[str] = []
+        tokens: list[tuple[str, bool]] = []
         index = 0
         while index < len(words):
             found = None
@@ -91,11 +113,17 @@ class KaggleVSLDictionary:
                     found_length = length
                     break
             if found:
-                matched.append(found)
+                tokens.append((found, True))
                 index += found_length
             else:
-                unknown.append(words[index])
+                tokens.append((words[index], False))
                 index += 1
+        return tokens
+
+    def longest_matches(self, text: str) -> tuple[list[str], list[str]]:
+        ordered = self.ordered_matches(text)
+        matched = [token_text for token_text, is_matched in ordered if is_matched]
+        unknown = [token_text for token_text, is_matched in ordered if not is_matched]
         return matched, unknown
 
     def _choose_video(self, label: str) -> str:

@@ -317,35 +317,36 @@ def lookup_word(word: str) -> dict:
 )
 def segment_sentence(payload: SegmentSentenceRequest) -> SegmentSentenceResponse:
     text = payload.text.strip()
-    matched_units, unknown = text_to_vsl_video_service.dictionary.longest_matches(text)
+    ordered = text_to_vsl_video_service.dictionary.ordered_matches(text)
     labels_dict = text_to_vsl_video_service.dictionary._load()
     tokens = []
-    for unit in matched_units:
-        key = normalized_key(unit)
-        entry = labels_dict.get(key)
-        filename = entry["videos"][0] if entry and entry["videos"] else None
-        tokens.append(
-            SentenceToken(
-                text=unit,
-                supported=True,
-                label=unit,
-                filename=filename,
-                video_url=f"/api/v1/videos/clips/{filename}" if filename else None,
-                suggestions=[],
+    for word_text, is_supported in ordered:
+        if is_supported:
+            key = normalized_key(word_text)
+            entry = labels_dict.get(key)
+            filename = entry["videos"][0] if entry and entry["videos"] else None
+            tokens.append(
+                SentenceToken(
+                    text=word_text,
+                    supported=True,
+                    label=word_text,
+                    filename=filename,
+                    video_url=f"/api/v1/videos/clips/{filename}" if filename else None,
+                    suggestions=[],
+                )
             )
-        )
-    for unk in unknown:
-        suggestions = text_to_vsl_video_service.dictionary.candidates(unk, limit=4)
-        tokens.append(
-            SentenceToken(
-                text=unk,
-                supported=False,
-                label=unk,
-                filename=None,
-                video_url=None,
-                suggestions=suggestions,
+        else:
+            suggestions = text_to_vsl_video_service.dictionary.candidates(word_text, limit=4)
+            tokens.append(
+                SentenceToken(
+                    text=word_text,
+                    supported=False,
+                    label=word_text,
+                    filename=None,
+                    video_url=None,
+                    suggestions=suggestions,
+                )
             )
-        )
     supported_count = sum(1 for t in tokens if t.supported)
     unsupported_count = len(tokens) - supported_count
     return SegmentSentenceResponse(
