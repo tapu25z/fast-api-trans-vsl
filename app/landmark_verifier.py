@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+RECOGNITION_EXAMPLES_DIR = BASE_DIR / "data" / "recognition_examples"
 HANDSIGN_DIR = BASE_DIR.parent / "HandSign"
 if str(HANDSIGN_DIR) not in sys.path:
     sys.path.insert(0, str(HANDSIGN_DIR))
@@ -117,46 +118,47 @@ class LandmarkVerifier:
                 np.savez(tmp.name, landmarks=normalized_lms, validity=trimmed_val)
                 tmp_path = tmp.name
 
-            # Check if right hand fingertips are tapping near left wrist (Pulse / Bắt mạch / Bệnh nhân)
-            wrist_pulse_touch = False
-            for f in range(len(trimmed_lms)):
-                if trimmed_val[f, 0] and trimmed_val[f, 1]:
-                    lw = trimmed_lms[f, 0]  # left wrist joint
-                    rf_index = trimmed_lms[f, 21 + 8]  # right index tip
-                    rf_middle = trimmed_lms[f, 21 + 12]  # right middle tip
-                    if np.linalg.norm(lw - rf_index) < 0.16 or np.linalg.norm(lw - rf_middle) < 0.16:
-                        wrist_pulse_touch = True
-                        break
-
             evaluator = self.get_evaluator()
 
-            # If pulse-touching gesture is detected, evaluate Bệnh nhân
-            if wrist_pulse_touch:
-                res_bn = evaluator.evaluate(
-                    tmp_path, "Bệnh nhân", recognition={"predicted_label": "Bệnh nhân", "confidence": 0.9}
-                ).to_dict()
-                sc = res_bn.get("form", {}).get("score")
-                if sc and sc >= 75.0:
-                    return "Bệnh nhân", round(sc / 100.0, 4)
+            # Labeled support recordings provide a data-driven few-shot path
+            # for signs the video classifier rejects. Apply the same transform
+            # to support examples and the query, then rank by normalized DTW.
+            from sign_eval.landmarks import calculate_dtw
 
-            # Otherwise test against top candidate labels
-            if candidate_labels:
-                best_label = None
-                best_score = 0.0
-                for label in candidate_labels[:5]:
-                    if label in evaluator.available_labels():
-                        try:
-                            r = evaluator.evaluate(
-                                tmp_path, label, recognition={"predicted_label": label, "confidence": 0.9}
-                            ).to_dict()
-                            sc = r.get("form", {}).get("score")
-                            if sc and sc >= 80.0 and sc > best_score:
-                                best_score = sc
-                                best_label = label
-                        except Exception:
-                            continue
-                if best_label:
-                    return best_label, round(best_score / 100.0, 4)
+            support_matches: list[tuple[float, str]] = []
+            for example_path in sorted(RECOGNITION_EXAMPLES_DIR.glob("*.npz")):
+                with np.load(example_path, allow_pickle=False) as example:
+                    example_label = str(example["label"].item())
+                    example_landmarks = np.asarray(example["landmarks"], dtype=np.float32)
+                distance, _ = calculate_dtw(normalized_lms, example_landmarks)
+                support_matches.append((distance, example_label))
+
+            if support_matches:
+                distance, label = min(support_matches)
+                confidence = min(0.95, float(np.exp(-distance)))
+                if confidence >= 0.75:
+                    return label, round(confidence, 4)
+
+            ranked: list[tuple[float, str]] = []
+            for label in (candidate_labels or [])[:5]:
+                if label not in evaluator.available_labels():
+                    continue
+                try:
+                    result = evaluator.evaluate(
+                        tmp_path,
+                        label,
+                        recognition={"predicted_label": label, "confidence": 0.9},
+                    ).to_dict()
+                    score = result.get("form", {}).get("score")
+                    if score is not None:
+                        ranked.append((float(score), label))
+                except Exception:
+                    continue
+
+            if ranked:
+                score, label = max(ranked)
+                if score >= 80.0:
+                    return label, round(score / 100.0, 4)
 
             return None
         except Exception:
