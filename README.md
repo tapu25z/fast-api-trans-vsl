@@ -19,16 +19,30 @@ MVP thử nghiệm cho ba luồng: **Text → video ký hiệu**, **Speech → v
 
 ## Tổng quan kiến trúc
 
-    Trình duyệt
-       │
-       ├── GET /                 giao diện demo (static/index.html)
-       └── /api/v1/...           FastAPI (app/main.py)
-              │
-              ├── Text ───────────┐
-              ├── Speech → Whisper├─> chọn nhãn ─> tìm MP4 trong từ điển ─> FFmpeg
-              │                   │                                  └─> static/generated/*.mp4
-              └── Video → MediaPipe (nếu có) → VideoMAE → nhãn → câu tiếng Việt
-                                                        └─ Ollama tùy chọn
+```mermaid
+flowchart LR
+    Browser[Trình duyệt] -->|Trang demo và request| API[FastAPI]
+    API --> Text[Text to video]
+    API --> Speech[Speech to video]
+    API --> Video[Video VSL to Text]
+
+    Text --> Normalize[Chọn nhãn: Ollama hoặc longest-match]
+    Speech --> Whisper[Whisper]
+    Whisper --> Normalize
+    Normalize --> Dict[Từ điển CSV]
+    Dict --> Clips[MP4 trong dataset]
+    Clips --> FFmpeg[FFmpeg nối clip]
+    FFmpeg --> Result[MP4 đã ghép và video_url]
+
+    Video --> Preprocess[Tiền xử lý video]
+    Preprocess --> VideoMAE[VideoMAE: 100 nhãn]
+    VideoMAE --> Labels[Lọc confidence và gộp nhãn]
+    Labels --> Ollama[Ollama tùy chọn]
+    Ollama --> Sentence[Câu tiếng Việt]
+    Labels --> Raw[Fallback: nhãn thô]
+    Sentence --> Response[JSON response]
+    Raw --> Response
+```
 
 | Thành phần | Module | Vai trò |
 |---|---|---|
@@ -48,19 +62,35 @@ Whisper, VideoMAE và Ollama đều không cần tải trong giai đoạn import
 
 Đây là pipeline chính để xem một từ/câu tiếng Việt dưới dạng chuỗi clip ký hiệu. **Ollama không bắt buộc**: nếu không có key hoặc dịch vụ LLM lỗi, hệ thống tự dùng cách ghép khớp dài nhất trong từ điển.
 
-    Request {text, exact}
-           │
-           ├── exact=true ─> chuẩn hóa khóa ─> tìm đúng một nhãn trong CSV
-           │                                  └─> lấy một MP4
-           │
-           └── exact=false ─> tạo danh sách nhãn ứng viên từ CSV
-                               ├─ Ollama có sẵn: chọn chuỗi nhãn hợp nghĩa
-                               └─ Ollama thiếu/lỗi: ghép cụm dài nhất trong câu
-                                          │
-                                          ├─ nhãn đã biết → chọn clip MP4
-                                          └─ từ không ghép được → unknown_words
-                                                    │
-                                                    └─ FFmpeg nối clip → video_url
+```mermaid
+flowchart TD
+    A[Request: text, exact] --> B{exact = true?}
+
+    B -->|Có| C[Chuẩn hóa khóa tìm kiếm]
+    C --> D{Có nhãn khớp chính xác trong CSV?}
+    D -->|Có| M[Chọn một nhãn và video]
+    D -->|Không| E404[HTTP 404: không có nhãn khớp]
+
+    B -->|Không| F[Tìm tối đa 250 nhãn ứng viên trong CSV]
+    F --> G{Ollama trả về nhãn hợp lệ?}
+    G -->|Có| H[Kiểm tra nhãn có thuộc từ điển]
+    H --> I{Có ít nhất một nhãn hợp lệ?}
+    I -->|Có| J[Dùng các nhãn Ollama chọn]
+    I -->|Không| K[Fallback longest-match]
+    G -->|Thiếu key hoặc lỗi| K
+    K --> L[Ghép cụm CSV dài nhất; ghi lại từ chưa khớp]
+
+    J --> N{Có nhãn để tạo video?}
+    L --> N
+    M --> O[Đọc MP4 đầu tiên cho mỗi nhãn]
+    N -->|Không| E502[HTTP 502: không tìm được nhãn]
+    N -->|Có| O
+    O --> P{Tối đa 30 clip và file có sẵn?}
+    P -->|Không| E[Trả lỗi giới hạn hoặc thiếu dataset]
+    P -->|Có| Q[FFmpeg chuẩn hóa và nối clip]
+    Q --> R[Lưu cache trong static/generated]
+    R --> S[Trả labels, unknown_words, clips, video_url]
+```
 
 ### Chế độ chính xác (exact=true)
 
