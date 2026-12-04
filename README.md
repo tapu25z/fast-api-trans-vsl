@@ -1,288 +1,312 @@
-# FastAPI Vietnamese Sign Language (VSL)
+# SignMate VSL — FastAPI demo
 
-API thử nghiệm chuyển đổi giữa tiếng Việt và Ngôn ngữ ký hiệu Việt Nam.
+MVP thử nghiệm cho ba luồng: **Text → video ký hiệu**, **Speech → video ký hiệu** và **video ký hiệu → Text**. Hệ thống dùng FastAPI làm API, CSV làm từ điển nhãn, video MP4 làm dữ liệu phát lại; mô hình AI chỉ tham gia ở một số bước và được nạp khi cần.
 
-Project có **2 luồng chính**:
+## Mục lục
 
-1. **Speech hoặc Text → VSL**: nhận câu tiếng Việt, trả danh sách nhãn VSL và
-   ghép các video ký hiệu thành một video để hiển thị.
-2. **Video VSL → Text**: tách video thành các đoạn, nhận diện từng ký hiệu và
-   ghép các nhãn thành câu tiếng Việt.
+- [Tổng quan kiến trúc](#tổng-quan-kiến-trúc)
+- [Luồng Text → video](#luồng-text--video-vsl)
+- [Luồng Speech → video](#luồng-speech--video-vsl)
+- [Luồng video → Text](#luồng-video-vsl--text)
+- [Cài đặt](#cài-đặt)
+- [Dataset video](#dataset-video)
+- [Cấu hình Ollama Cloud](#cấu-hình-ollama-cloud-tùy-chọn)
+- [Chạy ứng dụng](#chạy-ứng-dụng)
+- [API và cách thử](#api-và-cách-thử)
+- [Cấu trúc thư mục](#cấu-trúc-thư-mục)
+- [Giới hạn hiện tại](#giới-hạn-hiện-tại)
+- [Xử lý lỗi thường gặp](#xử-lý-lỗi-thường-gặp)
 
-> Đây là MVP nghiên cứu. Model nhận diện video hiện chỉ biết 100 nhãn, không
-> nhận diện được toàn bộ 3.314 nhãn của dataset Kaggle nếu chưa huấn luyện lại.
+## Tổng quan kiến trúc
 
-## Các model đang dùng
+    Trình duyệt
+       │
+       ├── GET /                 giao diện demo (static/index.html)
+       └── /api/v1/...           FastAPI (app/main.py)
+              │
+              ├── Text ───────────┐
+              ├── Speech → Whisper├─> chọn nhãn ─> tìm MP4 trong từ điển ─> FFmpeg
+              │                   │                                  └─> static/generated/*.mp4
+              └── Video → MediaPipe (nếu có) → VideoMAE → nhãn → câu tiếng Việt
+                                                        └─ Ollama tùy chọn
 
-| Thành phần | Model | Chức năng |
+| Thành phần | Module | Vai trò |
 |---|---|---|
-| Nhận dạng giọng nói | `openai/whisper-small` | Speech tiếng Việt → text |
-| Xử lý ngôn ngữ | Ollama Cloud `gpt-oss:120b` | Chuẩn hóa câu, chọn/ghép nhãn thành câu |
-| Nhận diện video VSL | `star092304/vi-sign-language-videomae-base` | Video một ký hiệu → một trong 100 nhãn |
+| HTTP API và kiểm tra request | app/main.py | Nhận JSON/file upload, giới hạn kích thước/định dạng, trả response JSON hoặc video. |
+| Từ điển VSL | data/kaggle_metadata/labels.csv, app/text_to_vsl_video.py | Ánh xạ nhãn LABEL với tên video VIDEO; tìm cụm khớp và chọn clip. |
+| Chuẩn hóa câu bằng LLM | app/ollama_normalizer.py | (Tùy chọn) Chọn chuỗi nhãn có trong danh sách ứng viên hoặc tạo câu từ nhãn nhận diện. |
+| Nhận dạng lời nói | app/speech_recognizer.py | Whisper chuyển âm thanh tiếng Việt thành văn bản. |
+| Lắp video | app/text_to_vsl_video.py | imageio-ffmpeg cung cấp FFmpeg để chuẩn hóa kích thước/tốc độ khung hình và nối clip. |
+| Tiền xử lý video ký hiệu | app/video_preprocessor.py | Tìm khoảng có bàn tay và vị trí bàn tay bằng MediaPipe nếu có model asset. |
+| Phân loại video ký hiệu | app/recognizer.py | VideoMAE dự đoán một trong 100 nhãn đã học. |
+| Dịch video thành câu | app/video_to_text.py | Chia video thành đoạn, lọc/gộp nhãn và hậu xử lý thành văn bản. |
+| Kiểm chứng landmark | app/landmark_verifier.py | Nhánh hỗ trợ tùy chọn dùng landmark/DTW và ví dụ gán nhãn để cứu một số dự đoán yếu. |
 
-Có thể hiểu project gồm hai model nghiệp vụ:
+Whisper, VideoMAE và Ollama đều không cần tải trong giai đoạn import ứng dụng. Whisper và VideoMAE được nạp ở lần đầu gọi chức năng tương ứng; Ollama là dịch vụ cloud và cần key nếu muốn dùng bước LLM.
 
-```text
-Model/luồng 1: Speech hoặc Text → VSL labels → ghép video
-Model/luồng 2: Video VSL → labels → câu tiếng Việt
-```
+## Luồng Text → video VSL
 
-## 1. Cài đặt
+Đây là pipeline chính để xem một từ/câu tiếng Việt dưới dạng chuỗi clip ký hiệu. **Ollama không bắt buộc**: nếu không có key hoặc dịch vụ LLM lỗi, hệ thống tự dùng cách ghép khớp dài nhất trong từ điển.
 
-Yêu cầu Python 3.11 trở lên.
+    Request {text, exact}
+           │
+           ├── exact=true ─> chuẩn hóa khóa ─> tìm đúng một nhãn trong CSV
+           │                                  └─> lấy một MP4
+           │
+           └── exact=false ─> tạo danh sách nhãn ứng viên từ CSV
+                               ├─ Ollama có sẵn: chọn chuỗi nhãn hợp nghĩa
+                               └─ Ollama thiếu/lỗi: ghép cụm dài nhất trong câu
+                                          │
+                                          ├─ nhãn đã biết → chọn clip MP4
+                                          └─ từ không ghép được → unknown_words
+                                                    │
+                                                    └─ FFmpeg nối clip → video_url
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements-ml.txt
-```
+### Chế độ chính xác (exact=true)
 
-Windows:
+Chế độ này tra toàn bộ nội dung như **một nhãn duy nhất**, không gọi Ollama, không chia câu và không thay từ bằng nhãn gần giống. Hợp với việc tra một từ/cụm từ trong bài học. Ví dụ “địa chỉ” trả clip của chính nhãn đó. Nếu từ không có trong từ điển, API trả HTTP 404. Giá trị “0” được quy về nhãn “0 (số không)” nếu nhãn này có trong CSV.
 
-```powershell
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements-ml.txt
-```
+### Chế độ câu (exact=false, mặc định)
 
-## 2. Cấu hình Ollama Cloud
+1. Chuẩn hóa văn bản để tra cứu (Unicode NFC, không phân biệt hoa/thường, bỏ dấu câu và gộp khoảng trắng).
+2. Tạo tối đa 250 nhãn ứng viên bằng mức trùng từ, cụm khớp chính xác và điểm gần đúng.
+3. Nếu cấu hình được Ollama Cloud, gửi câu và danh sách ứng viên cho model. Model được yêu cầu chỉ chọn nhãn có sẵn, ưu tiên cụm dài và không tự tạo nhãn mới.
+4. Nếu thiếu API key, Ollama trả lỗi hoặc output không có nhãn hợp lệ, dùng thuật toán **longest match**: tại mỗi vị trí, tìm cụm từ dài nhất có trong từ điển rồi chuyển sang vị trí kế tiếp.
+5. Từ không được ghép vẫn được liệt kê trong unknown_words; hệ thống vẫn có thể tạo video từ các nhãn tìm thấy, miễn là có ít nhất một nhãn.
+6. Với mỗi nhãn, lấy video đầu tiên được ghi trong CSV. FFmpeg chuyển clip về cùng kích thước/tốc độ khung hình rồi nối theo thứ tự.
+7. File kết quả được lưu trong static/generated/; response trả video_url để trình duyệt phát.
 
-Tạo biến môi trường `OLLAMA_API_KEY` trước khi chạy API.
+Video kết quả được cache theo tên các clip. Gửi lại cùng chuỗi nhãn sẽ dùng file đã ghép nếu file đó còn tồn tại.
 
-macOS/Linux:
+## Luồng Speech → video VSL
 
-```bash
-export OLLAMA_API_KEY="YOUR_OLLAMA_CLOUD_KEY"
-```
+    file âm thanh
+       → kiểm tra phần mở rộng, dung lượng và file rỗng
+       → ghi file tạm
+       → FFmpeg giải mã về mono, 16 kHz
+       → Whisper (mặc định openai/whisper-small) nhận dạng tiếng Việt
+       → gửi transcript qua pipeline Text → video ở trên
+       → trả transcript + labels + clips + video_url
+
+File tạm được xóa sau khi xử lý. Luồng này cần thư viện ML và model Whisper; nó không thể chạy chỉ với CSV/video. Nếu Ollama không có key thì **bước sau Whisper** vẫn có thể dùng longest-match fallback.
+
+Định dạng được API chấp nhận: WAV, MP3, M4A, AAC, OGG, WebM, MP4. Kích thước tối đa 25 MB.
+
+## Luồng video VSL → Text
+
+    video upload (≤100 MB, ≤120 giây)
+       → đọc thời lượng và lấy hoạt động bàn tay (MediaPipe nếu có asset)
+       → chia thành N đoạn thời gian
+       → lấy 16 frame mỗi đoạn, crop vuông quanh vùng bàn tay
+       → VideoMAE dự đoán top-3 lớp cho từng đoạn
+       → giữ nhãn tốt nhất nếu confidence ≥ min_confidence
+       → bỏ nhãn trùng liền nhau
+       → nếu không có nhãn đạt ngưỡng: thử landmark verifier (nếu có model/support data)
+       → Ollama tạo câu; nếu thiếu/lỗi, trả chuỗi nhãn thô
+
+expected_signs > 0 đặt số đoạn theo người dùng cung cấp. Khi bằng 0, hệ thống ước tính số đoạn bằng thời lượng hoạt động chia cho segment_seconds, làm tròn và giới hạn tối đa 30 đoạn. Nếu không tìm được nhãn nào sau lọc và bước kiểm chứng, API trả lỗi 422.
+
+Model star092304/vi-sign-language-videomae-base chỉ phân loại **100 lớp**. MediaPipe có thể xác định đoạn hoạt động và tâm hai bàn tay, nhưng không thay thế model phân loại. Asset models/hand_landmarker.task là tùy chọn; nếu không có, pipeline bỏ qua bước tìm tay và dùng toàn thời lượng video.
+
+## Cài đặt
+
+Yêu cầu Python 3.11 trở lên. Tạo môi trường ảo và cài bộ phụ thuộc đầy đủ để chạy cả API, xử lý video và model ML:
+
+    python3.11 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install --upgrade pip
+    pip install -r requirements-ml.txt
 
 Windows PowerShell:
 
-```powershell
-$env:OLLAMA_API_KEY="YOUR_OLLAMA_CLOUD_KEY"
-```
+    py -3.11 -m venv .venv
+    .venv\Scripts\Activate.ps1
+    python -m pip install --upgrade pip
+    pip install -r requirements-ml.txt
 
-Model mặc định là `gpt-oss:120b`. Có thể đổi bằng biến `OLLAMA_MODEL`. Không
-commit hoặc gửi API key lên Git.
+requirements-ml.txt bao gồm requirements.txt, PyTorch, Transformers, OpenCV, MediaPipe và các thư viện nhận diện. Lần đầu gọi Whisper/VideoMAE, Hugging Face sẽ tải trọng số về cache; cần kết nối Internet và có đủ dung lượng đĩa. Có thể chạy riêng API cơ bản với requirements.txt cùng OpenCV và NumPy, nhưng các luồng nhận dạng ML sẽ chưa hoạt động.
 
-## 3. Tải dataset VSL từ Kaggle
+## Dataset video
 
-Dataset: [VSL - Vietnamese Sign Languages trên Kaggle](https://www.kaggle.com/datasets/aresusayhi/vsl-vietnamese-sign-languages)
+Dataset tham chiếu: [VSL - Vietnamese Sign Languages trên Kaggle](https://www.kaggle.com/datasets/aresusayhi/vsl-vietnamese-sign-languages). Dữ liệu gốc có 4.362 video. Repo đã kèm data/kaggle_metadata/labels.csv; file này là chỉ mục nhãn/tên video, không chứa video.
 
-Dataset có 4.362 video và 3.314 nhãn sau chuẩn hóa. Project cần đúng cấu trúc:
+Cấu trúc thư mục mà dịch vụ tìm kiếm:
 
-```text
-data/kaggle_metadata/labels.csv
-data/kaggle_dataset/videos/*.mp4
-```
+    data/
+    ├── kaggle_metadata/
+    │   └── labels.csv
+    └── kaggle_dataset/
+        └── videos/
+            ├── D0001N.mp4
+            └── ...
 
-### Cách A — dùng script của project
+Tải video theo danh sách CSV bằng script đi kèm:
 
-File `labels.csv` đã có sẵn trong project. Chạy:
+    source .venv/bin/activate
+    python scripts/download_kaggle_dataset.py
 
-```bash
-python scripts/download_kaggle_dataset.py
-```
+Script tải các tên duy nhất trong cột VIDEO và lưu vào data/kaggle_dataset/videos/. Mặc định script tải từng clip từ máy chủ QIPEDC; có thể tiếp tục chạy sau khi bị ngắt vì các file hoàn chỉnh đã có sẽ được bỏ qua. Tải đủ bộ cần khoảng vài GB dung lượng trống. Đếm file sau khi tải:
 
-Script tải đúng 4.362 video, tự bỏ qua file đã có và tiếp tục được nếu bị ngắt.
+    find data/kaggle_dataset/videos -type f -name '*.mp4' | wc -l
 
-### Cách B — tải trực tiếp bằng Kaggle CLI
+Kết quả mong đợi là 4362. Không cần tải lại labels.csv. Nếu muốn dùng Kaggle CLI thay cho nguồn mặc định của script, cài và đăng nhập Kaggle CLI, sau đó đặt VSL_DOWNLOAD_SOURCE=kaggle trước khi chạy script.
 
-Cài và đăng nhập Kaggle CLI, sau đó chạy:
+Video dataset và video kết quả nằm trong .gitignore; không được commit cùng mã nguồn.
 
-```bash
-kaggle datasets download \
-  -d aresusayhi/vsl-vietnamese-sign-languages \
-  -p data/kaggle_download \
-  --unzip
-```
+## Cấu hình Ollama Cloud (tùy chọn)
 
-Sao chép dữ liệu về đúng cấu trúc project:
+Ollama hỗ trợ hai việc: (1) chọn nhãn phù hợp hơn cho câu dài ở Text/Speech → video; (2) diễn đạt chuỗi nhãn từ Video → Text thành câu tiếng Việt. Nó **không lưu video, không thay thế từ điển CSV, và không phải điều kiện để ghép một clip exact**.
 
-```bash
-mkdir -p data/kaggle_dataset/videos data/kaggle_metadata
-cp data/kaggle_download/Dataset/Videos/*.mp4 data/kaggle_dataset/videos/
-cp data/kaggle_download/Dataset/Labels/label.csv data/kaggle_metadata/labels.csv
-```
+1. Tạo API key trong trang cài đặt Ollama Cloud.
+2. Tạo file .env từ mẫu và điền key:
 
-Nếu tên `label.csv` hoặc vị trí sau giải nén khác, tìm file chứa các cột
-`VIDEO` và `LABEL`, rồi đổi tên thành `data/kaggle_metadata/labels.csv`.
+    cp .env.example .env
 
-Kiểm tra số video:
+Nội dung .env:
 
-```bash
-find data/kaggle_dataset/videos -name '*.mp4' | wc -l
-```
+    OLLAMA_API_KEY=your_key_here
+    OLLAMA_HOST=https://ollama.com
+    OLLAMA_MODEL=gpt-oss:120b
 
-Kết quả mong đợi: `4362`.
+OLLAMA_HOST và OLLAMA_MODEL có giá trị mặc định; API key là tùy chọn. Không commit .env, không đưa API key vào frontend hoặc chia sẻ key công khai. Sau khi sửa .env, khởi động lại API để cấu hình model/host mới được nạp.
 
-## 4. Chạy FastAPI
+### Hành vi khi không có key
 
-```bash
-source .venv/bin/activate
-uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
+| Chức năng | Khi không cấu hình Ollama |
+|---|---|
+| Text → video, exact=true | Tra đúng một nhãn trong CSV, không gọi Ollama. |
+| Text → video, exact=false | Ghép cụm dài nhất từ từ điển; các từ không ghép được ghi trong unknown_words. |
+| Speech → video | Whisper nhận transcript, sau đó dùng cùng fallback từ điển như Text → video. |
+| Video → Text | Trả các nhãn nhận diện được ghép bằng dấu phẩy, language_model là raw-labels-fallback. |
 
-Mở:
+Fallback từ điển có thể giữ lại từ/ngữ chưa biết hoặc ghép câu chưa tự nhiên. Ollama giúp chọn nhãn theo ngữ cảnh, nhưng cũng chỉ được phép chọn trong danh sách ứng viên có sẵn.
 
-- Demo: http://127.0.0.1:8000
-- Swagger: http://127.0.0.1:8000/docs
-- OpenAPI JSON: http://127.0.0.1:8000/openapi.json
+## Chạy ứng dụng
 
-Lần chạy đầu, Whisper và VideoMAE sẽ được tải từ Hugging Face. Các lần sau dùng
-model đã cache trên máy.
+Từ thư mục repo, kích hoạt môi trường ảo rồi chạy:
 
-## 5. Speech hoặc Text → VSL
+    source .venv/bin/activate
+    uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-### Pipeline
+Trên Windows dùng lệnh uvicorn app.main:app --host 127.0.0.1 --port 8000 sau khi kích hoạt .venv.
 
-```text
-Speech
-  → Whisper chuyển thành text
-  → gpt-oss:120b chuẩn hóa/tách câu
-  → đối chiếu labels.csv
-  → danh sách labels
-  → lấy các MP4 tương ứng từ dataset
-  → FFmpeg ghép video
-  → trả labels + video_url để giao diện phát video
+- Demo: <http://127.0.0.1:8000>
+- Swagger UI: <http://127.0.0.1:8000/docs>
+- OpenAPI JSON: <http://127.0.0.1:8000/openapi.json>
+- Health: <http://127.0.0.1:8000/health>
+- Tình trạng model VSL: <http://127.0.0.1:8000/api/v1/models/vsl/status>
+- Tình trạng model Speech: <http://127.0.0.1:8000/api/v1/models/speech/status>
 
-Text
-  → gpt-oss:120b chuẩn hóa/tách câu
-  → các bước còn lại giống Speech
-```
+Status có thể báo loaded=false trước khi model được dùng lần đầu; đây là nạp model theo yêu cầu, không có nghĩa ứng dụng chưa khởi động.
 
-### Text → VSL
+## API và cách thử
 
-```http
-POST /api/v1/translate/text-to-vsl-video
-Content-Type: application/json
-```
+### Text → video
 
-Request:
+POST /api/v1/translate/text-to-vsl-video, Content-Type: application/json.
 
-```json
-{"text": "địa chỉ tỉnh"}
-```
+Từ/cụm chính xác, không cần Ollama:
 
-Response mẫu:
+    curl -X POST http://127.0.0.1:8000/api/v1/translate/text-to-vsl-video \
+      -H 'Content-Type: application/json' \
+      -d '{"text":"địa chỉ","exact":true}'
 
-```json
-{
-  "normalized_text": "địa chỉ tỉnh",
-  "labels": ["địa chỉ", "tỉnh"],
-  "unknown_words": [],
-  "model": "gpt-oss:120b",
-  "clips": [
-    {"label": "địa chỉ", "filename": "D0001N.mp4"},
-    {"label": "tỉnh", "filename": "D0002.mp4"}
-  ],
-  "video_url": "/static/generated/cfd97c3b08649751f140.mp4"
-}
-```
+Câu nhiều nhãn, thử Ollama rồi tự fallback nếu thiếu key:
 
-Backend chính chỉ cần đọc trường `labels`. `video_url` là đường dẫn tương đối để
-frontend cùng server phát video đã ghép.
+    curl -X POST http://127.0.0.1:8000/api/v1/translate/text-to-vsl-video \
+      -H 'Content-Type: application/json' \
+      -d '{"text":"địa chỉ tỉnh"}'
 
-### Speech → VSL
+Request có text dài 1–1000 ký tự và exact tùy chọn (mặc định false). Response có dạng:
 
-```http
-POST /api/v1/translate/speech-to-vsl-video
-Content-Type: multipart/form-data
-```
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/v1/translate/speech-to-vsl-video \
-  -F 'file=@ghi-am.wav'
-```
-
-Hỗ trợ WAV, MP3, M4A, AAC, OGG, WebM và MP4. Response giống Text → VSL và có
-thêm `transcript` cùng `speech_model`.
-
-## 6. Video VSL → Text
-
-### Pipeline
-
-```text
-Video VSL
-  → kiểm tra định dạng, dung lượng, thời lượng
-  → chia video thành các đoạn ký hiệu
-  → lấy 16 frame cho mỗi đoạn
-  → VideoMAE dự đoán top-3 nhãn
-  → bỏ kết quả dưới min_confidence
-  → gộp các nhãn trùng liền nhau
-  → gpt-oss:120b chuyển chuỗi nhãn thành câu tiếng Việt
-  → trả text + labels + kết quả từng segment
-```
-
-Endpoint:
-
-```http
-POST /api/v1/translate/video-to-text
-Content-Type: multipart/form-data
-```
-
-Ví dụ:
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/v1/translate/video-to-text \
-  -F 'file=@video-cau-vsl.mp4' \
-  -F 'expected_signs=2' \
-  -F 'segment_seconds=4' \
-  -F 'min_confidence=0.35'
-```
-
-Tham số:
-
-- `expected_signs`: số ký hiệu trong video; `0` để hệ thống tự ước lượng.
-- `segment_seconds`: độ dài dự kiến của một ký hiệu, mặc định 4 giây.
-- `min_confidence`: ngưỡng giữ lại dự đoán, mặc định `0.35`.
-
-Response mẫu:
-
-```json
-{
-  "filename": "vsl-two-signs.mp4",
-  "text": "Xin lỗi, ban ngày.",
-  "labels": ["Xin lỗi", "Ban ngày"],
-  "segments": [
     {
-      "index": 0,
-      "start_seconds": 0.0,
-      "end_seconds": 3.98,
-      "label": "Xin lỗi",
-      "confidence": 0.748855,
-      "accepted": true,
-      "top_predictions": []
+      "normalized_text": "địa chỉ tỉnh",
+      "labels": ["địa chỉ", "tỉnh"],
+      "unknown_words": [],
+      "model": "longest-match-fallback",
+      "clips": [
+        {"label": "địa chỉ", "filename": "D0001N.mp4"},
+        {"label": "tỉnh", "filename": "D0002.mp4"}
+      ],
+      "video_url": "/static/generated/<cache-key>.mp4"
     }
-  ],
-  "duration_seconds": 7.96,
-  "segment_seconds": 3.98,
-  "recognition_model": "star092304/vi-sign-language-videomae-base",
-  "language_model": "gpt-oss:120b"
-}
-```
 
-## 7. Giao diện demo
+model sẽ là dataset-exact ở chế độ exact, tên Ollama khi LLM chọn nhãn, hoặc longest-match-fallback khi dùng từ điển. Backend/UI nên dùng labels, unknown_words, clips và phát video tại video_url. Tối đa 30 nhãn/clip cho một lần ghép.
 
-Trang `http://127.0.0.1:8000` có hai khu vực:
+### Speech → video
 
-- **Speech hoặc Text → video VSL**: nhập text, ghi âm hoặc chọn file âm thanh;
-  frontend đọc `video_url` và phát video đã ghép.
-- **Video VSL → Text**: chọn video, API trả câu và danh sách nhãn để in lên màn
-  hình.
+POST /api/v1/translate/speech-to-vsl-video, multipart/form-data:
 
-## 8. Kiểm thử
+    curl -X POST http://127.0.0.1:8000/api/v1/translate/speech-to-vsl-video \
+      -F 'file=@ghi-am.wav'
 
-```bash
-python -m pytest -q
-```
+Response tương tự Text → video và bổ sung transcript, speech_model.
 
-## Giới hạn cần biết
+### Video → Text
 
-- VideoMAE hiện chỉ có 100 nhãn. Ví dụ `D0002.mp4` có nhãn thật là `tỉnh`, nhưng
-  model 100 lớp không có nhãn `tỉnh` nên có thể dự đoán sai thành `Cứu`.
-- Có đủ 4.362 video giúp luồng Text/Speech → VSL ghép được nhiều từ hơn, nhưng
-  không tự làm VideoMAE biết 3.314 nhãn.
-- Muốn Video → Text nhận diện toàn bộ dataset cần huấn luyện lại model phân loại
-  với toàn bộ nhãn, hoặc xây dựng mô hình nhận diện chuỗi VSL chuyên dụng.
-- Bản MVP chia video theo thời gian. Nếu biết số ký hiệu, nên truyền
-  `expected_signs` để có kết quả ổn định hơn.
+POST /api/v1/translate/video-to-text, multipart/form-data:
+
+    curl -X POST http://127.0.0.1:8000/api/v1/translate/video-to-text \
+      -F 'file=@video-vsl.mp4' \
+      -F 'expected_signs=2' \
+      -F 'segment_seconds=4' \
+      -F 'min_confidence=0.35'
+
+| Tham số | Mặc định | Phạm vi | Ý nghĩa |
+|---|---:|---:|---|
+| expected_signs | 0 | 0–30 | Số ký hiệu đã biết; 0 bật ước lượng tự động. |
+| segment_seconds | 4.0 | 1–15 giây | Thời lượng ước tính của mỗi ký hiệu khi tự chia. |
+| min_confidence | 0.35 | 0–1 | Ngưỡng confidence để giữ nhãn dự đoán tốt nhất của mỗi đoạn. |
+
+Response trả text, labels, segments (thời điểm, confidence, top predictions, nhãn được nhận hay bị loại), thời lượng video và tên model.
+
+### Từ điển và clip
+
+- GET /api/v1/vocabulary/summary: số mục từ điển, danh sách 100 nhãn VideoMAE và ví dụ nhãn.
+- GET /api/v1/vocabulary/search?q=địa%20chỉ: tìm nhãn gần với truy vấn.
+- GET /api/v1/vocabulary/word/{word}: tra một nhãn hoặc nhận gợi ý.
+- POST /api/v1/translate/segment-sentence với {"text":"..."}: xem các token nào khớp từ điển, trước khi tạo video.
+- GET /api/v1/videos/clips/{filename}: phát clip gốc trong dataset.
+- GET /static/generated/{filename}: phát video đã ghép.
+
+## Cấu trúc thư mục
+
+    app/
+      main.py                 # FastAPI routes, validate request/response
+      text_to_vsl_video.py    # CSV dictionary, text matching, clip lookup, FFmpeg
+      ollama_normalizer.py    # Ollama Cloud requests và chuẩn hóa nhãn/câu
+      speech_recognizer.py    # Whisper speech-to-text
+      video_to_text.py        # Chia đoạn, phân loại, lọc và ghép nhãn
+      recognizer.py           # VideoMAE classifier (lazy-load)
+      video_preprocessor.py   # Phát hiện hoạt động tay/crop frame
+      landmark_verifier.py    # Kiểm chứng phụ bằng landmark và DTW
+    data/
+      kaggle_metadata/labels.csv          # Chỉ mục VIDEO ↔ LABEL (được commit)
+      kaggle_dataset/videos/*.mp4         # Clip gốc (tải riêng, gitignored)
+      recognition_examples/*.npz          # Ví dụ landmark hỗ trợ nếu có
+    static/
+      index.html                           # Demo frontend
+      generated/*.mp4                     # Video ghép (sinh khi gọi API, gitignored)
+    scripts/
+      download_kaggle_dataset.py           # Tải clip theo danh sách CSV
+
+## Giới hạn hiện tại
+
+- **VideoMAE chỉ có 100 lớp**, trong khi CSV có hàng nghìn nhãn. Dataset đầy đủ giúp phát clip Text/Speech → video cho nhiều nhãn; nó **không tự mở rộng** lớp nhận diện Video → Text.
+- Video đầu vào được chia theo thời gian, không phát hiện ranh giới ngôn ngữ tự nhiên. Nên nhập expected_signs nếu biết số ký hiệu.
+- Nhận dạng ngôn ngữ ký hiệu là nhận dạng ngôn ngữ theo tay/mặt/ngữ cảnh. Nối các clip từ vựng hoặc chuyển nhãn rời rạc thành một câu không tương đương dịch VSL đầy đủ về ngữ pháp.
+- Longest-match là fallback dựa trên từ điển. Nó không hiểu đầy đủ ngữ nghĩa, có thể ghép sai cụm trong câu dài và để từ không hỗ trợ trong unknown_words.
+- Ollama chỉ chọn nhãn trong danh sách ứng viên được đưa vào; nếu nhãn thật bị thiếu khỏi ứng viên, LLM cũng không thể chọn nó.
+- Whisper và VideoMAE cần cài dependencies ML và tải model. Máy thiếu RAM/VRAM hoặc mạng có thể làm lần nạp đầu lâu hoặc thất bại.
+- Bộ dataset/video kết quả không được đưa vào Git. Mỗi máy chạy demo cần tải riêng các MP4 vào đúng cấu trúc.
+
+## Xử lý lỗi thường gặp
+
+| Hiện tượng | Nguyên nhân thường gặp | Cách xử lý |
+|---|---|---|
+| Thiếu OLLAMA_API_KEY | Chưa cấu hình key. Với Text → video, service sẽ thử fallback từ điển; với Video → Text, câu trả về có thể là nhãn thô. | Cấu hình .env nếu muốn dùng LLM; nếu demo một nhãn, đặt exact=true. |
+| Thiếu <tên>.mp4 hoặc Clip không tồn tại | Clip chưa tải hoặc đặt sai thư mục. | Chạy python scripts/download_kaggle_dataset.py; kiểm tra data/kaggle_dataset/videos/. |
+| Text → video trả unknown_words | Không có nhãn khớp chính xác/cụm từ trong CSV, hoặc fallback không hiểu ngữ cảnh. | Tra /api/v1/vocabulary/search; thử từ/cụm gần với nhãn dataset hoặc cấu hình Ollama. |
+| Model chưa sẵn sàng khi gửi video | Thiếu PyTorch/Transformers/OpenCV, không tải được model, hoặc bộ nhớ không đủ. | Cài requirements-ml.txt, kiểm tra kết nối Hugging Face và endpoint /api/v1/models/vsl/status. |
+| Video → Text không thấy tay | Không cài MediaPipe, không có models/hand_landmarker.task, hoặc tay bị che/khuất. | Quay rõ hai tay và nửa thân trên; tùy chọn cài asset MediaPipe tương thích. |
+| FFmpeg không ghép được | Thiếu clip hợp lệ hoặc file video nguồn lỗi. | Kiểm tra clip .mp4, quyền ghi static/generated/ và log lỗi server. |
